@@ -14,6 +14,7 @@ PORT=${PORT:-8080}
 export Q38_MTP_DRAFTS=${Q38_MTP_DRAFTS:-3} Q38_MTP_PSTEP=${Q38_MTP_PSTEP:-1}   # 3 MTP drafts, depth cut by confidence
 export Q38_CPU_LOOKAHEAD=${Q38_CPU_LOOKAHEAD:-1} Q38_CPU_LOOKAHEAD_MAX=${Q38_CPU_LOOKAHEAD_MAX:-2}   # read next layer's likely experts early
 export KMP_BLOCKTIME=${KMP_BLOCKTIME:-1}   # OpenMP threads spin 1 ms between jobs, then sleep
+export Q38_ASYNC_READ=${Q38_ASYNC_READ:-1} Q38_ASYNC_THREADS=${Q38_ASYNC_THREADS:-4}   # read missing experts while cached ones compute
 case "${1:-chat}" in
   chat)  exec "$COLI" chat --model "$MODEL" --ram "$RAM" --cap "$CAP" ;;
   run)   shift; exec "$COLI" run --model "$MODEL" --ram "$RAM" --cap "$CAP" "$@" ;;

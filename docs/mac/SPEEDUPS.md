@@ -1,4 +1,4 @@
-# How I took Qwen4-35B from 5.5 to 12.3 tok/s on a 16 GB Mac
+# How I took Qwen4-35B from 5.5 to 14.2 tok/s on a 16 GB Mac
 
 The model is Qwen4-35B-A3B, a UD-Q4_K_M GGUF, 35 GB on disk. The Mac is an M1 Pro with 16 GB of RAM. The engine is colibri, which keeps hot experts in RAM and streams the rest from the SSD.
 
@@ -16,7 +16,8 @@ Technique detail: [TECHNIQUES.md](TECHNIQUES.md). How I measured: [BENCHMARKING.
 | 5 | Dec 12 | -8.5% step time | NEON activation quantizer, tiny matmuls on one thread |
 | 6 | Dec 12 | hc 33 -> 26.5 ms | Hyper-connection math on all cores |
 | 7 | Dec 12 | -15% step time | Threads stay awake 1 ms between jobs |
-| Now | Dec 12 | 12.3 | Real chat settings, average of 3 runs (best 12.5) |
+| 8 | Dec 12 | 12.0 -> 14.2 | Read missing experts while cached ones compute |
+| Now | Dec 12 | 14.2 | Real chat settings, average of 3 runs |
 
 The day-to-day numbers came from different prompts and machine states, so they don't add up exactly. The last row is a clean test. I ran the start-of-day engine and today's engine 3 times each on the same chat settings. Before: 9.2, 9.6, 10.3. After: 12.5, 12.0, 12.5.
 

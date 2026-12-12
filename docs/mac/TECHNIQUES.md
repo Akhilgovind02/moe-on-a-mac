@@ -69,6 +69,16 @@ The libomp team went to sleep right after each region, and waking it cost about 
 
 Microbench: empty region 18 to 1.4 us, an 8192 to 256 matmul 101 to 27 us. Engine: median step 275 to 233 ms over 6 interleaved pairs with identical text. 2 of the 6 runs showed no gain, one of them with swap activity. I have not found the cause of the other.
 
+## Read missing experts while the cached ones compute
+
+`Q38_ASYNC_READ=1`, `Q38_ASYNC_THREADS=4`. A decode layer used to read its missing experts and only then compute all of them, so the CPU sat idle for the whole SSD wait: about 84 ms of a 265 ms step.
+
+Now the layer's distinct experts are put in cached-first order. The main thread reserves slots for the misses, with the cached experts protected from eviction, and hands the reads to a small pool of I/O threads, one job per tensor. Meanwhile the OpenMP team computes the shared expert and the cached experts. Then it waits for the pool, publishes the new slots, and computes the rest.
+
+Each assignment's output is its own, and each row's sum still follows the router order, so the bits do not change. The greedy text was identical in all 15 test runs.
+
+Disk wait the CPU sees: 84 to 34 ms per step. Step median: 266 to 231 ms (4 threads), 222 ms (6 threads). Real chat settings: 12.0 to 14.2 tok/s. With 8 threads one run in two collapsed, every phase slow at once, so keep the thread count modest.
+
 ## Metal experiments (negative so far)
 
 - Routed experts on the GPU: 8.8 vs 10.5 tok/s on CPU. Each layer's commit-to-GPU-start costs about 1 ms, and that ate the gain.

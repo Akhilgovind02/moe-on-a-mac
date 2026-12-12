@@ -5958,6 +5958,58 @@ static void q38_car_adjust(const Model *m,int layer,const float *p,int *ix,float
         if(best>=0){ix[z]=best;val[z]=p[best];g_q38_car_swaps++;}
     }
 }
+/* Q38_ASYNC_READ=1 (GGUF experts, CPU decode): a layer's missing experts are read by I/O threads
+ * of their own while the team computes the shared expert and the cached experts; the team then
+ * waits and computes the rest. The slots are reserved on this thread first (the layer's cached
+ * experts protected), and only the I/O threads write them until q38aio_wait returns. Experts are
+ * reordered cached-first: each assignment's output is still its own and the row's sum follows the
+ * router order, so the bits do not change. Q38_ASYNC_THREADS (4) readers, one job a tensor. */
+#define Q38_AIO_MAX 512   /* distinct experts a layer's async path takes; more: the batch loader */
+typedef struct Q38Aio {
+    pthread_mutex_t mx; pthread_cond_t go, fin;
+    Model *m; const gguf_tensor *t[3];
+    int n, next, done, eid[3 * Q38_AIO_MAX]; Slot *slot[3 * Q38_AIO_MAX];
+} Q38Aio;
+static Q38Aio g_aio; static int g_aio_on = -1;
+static void *q38aio_main(void *p) {
+    (void)p;
+    pthread_mutex_lock(&g_aio.mx);
+    for (;;) {
+        while (g_aio.next >= g_aio.n) pthread_cond_wait(&g_aio.go, &g_aio.mx);
+        const int j = g_aio.next++;
+        pthread_mutex_unlock(&g_aio.mx);
+        q38_gg_read_expert_k(g_aio.m, g_aio.t, g_aio.eid[j], g_aio.slot[j], j % 3);
+        pthread_mutex_lock(&g_aio.mx);
+        if (++g_aio.done == g_aio.n) pthread_cond_signal(&g_aio.fin);
+    }
+    return NULL;
+}
+static int q38aio_ready(void) {
+    if (g_aio_on >= 0) return g_aio_on;
+    const char *e = getenv("Q38_ASYNC_READ"); g_aio_on = 0;
+    if (!(e && *e == '1') || !g_q38_gguf) return 0;
+    const char *tn = getenv("Q38_ASYNC_THREADS"); int nt = tn && *tn ? atoi(tn) : 4;
+    if (nt < 1) nt = 1; if (nt > 16) nt = 16;
+    pthread_mutex_init(&g_aio.mx, NULL); pthread_cond_init(&g_aio.go, NULL); pthread_cond_init(&g_aio.fin, NULL);
+    for (int i = 0; i < nt; i++) { pthread_t th; if (pthread_create(&th, NULL, q38aio_main, NULL)) { fprintf(stderr, "Q38_ASYNC_READ: thread start failed\n"); exit(1); } pthread_detach(th); }
+    fprintf(stderr, "[qwen38] async expert reads on: %d I/O threads (Q38_ASYNC_THREADS)\n", nt);
+    return g_aio_on = 1;
+}
+/* hand experts eid[0..n) (slots reserved, eid -1) to the readers: three jobs each */
+static void q38aio_post(Model *m, int layer, const int *eid, Slot *const *slot, int n) {
+    pthread_mutex_lock(&g_aio.mx);
+    g_aio.m = m; q38_gg_expert_tensors(m, layer, g_aio.t);
+    for (int j = 0; j < 3 * n; j++) { g_aio.eid[j] = eid[j / 3]; g_aio.slot[j] = slot[j / 3]; }
+    g_aio.done = 0; g_aio.next = 0; g_aio.n = 3 * n;
+    pthread_cond_broadcast(&g_aio.go);
+    pthread_mutex_unlock(&g_aio.mx);
+}
+static void q38aio_wait(void) {
+    pthread_mutex_lock(&g_aio.mx);
+    while (g_aio.done < g_aio.n) pthread_cond_wait(&g_aio.fin, &g_aio.mx);
+    g_aio.n = g_aio.next = g_aio.done = 0;
+    pthread_mutex_unlock(&g_aio.mx);
+}
 static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int S,float *out,
                                   const float *logits_in,int routed_only,int row0,
                                   const int *idx_in,const float *gates_in,const uint8_t *dev_in) {
@@ -6015,6 +6067,42 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
         if(j==nu)uniq[nu++]=idx[i];
         cnt[j]++;nc++;
     }
+    /* Q38_ASYNC_READ: cached experts first, the misses' reads started now (see q38aio_post) */
+    int aio=0,nh=nu;
+    if(nu>=2&&nu<=Q38_AIO_MAX&&nu<=m->cache[layer].cap&&!cuda&&!idx_in&&q38aio_ready()
+#ifdef Q38_METAL
+       &&!g_q38_mx
+#endif
+      ){
+        LCache *lc=&m->cache[layer];q38_cache_grow_ok(lc);
+        int tu[Q38_AIO_MAX],tc[Q38_AIO_MAX],n2=0;
+        nh=0;
+        for(int j=0;j<nu;j++)if(lc->by_expert[uniq[j]]>=0){tu[n2]=uniq[j];tc[n2++]=cnt[j];nh++;}
+        for(int j=0;j<nu;j++)if(lc->by_expert[uniq[j]]<0){tu[n2]=uniq[j];tc[n2++]=cnt[j];}
+        memcpy(uniq,tu,(size_t)nu*sizeof(int));memcpy(cnt,tc,(size_t)nu*sizeof(int));
+        if(nh<nu&&nu<=lc->cap){
+            aio=1;
+            unsigned char *prot=(unsigned char*)calloc((size_t)lc->cap,1);
+            if(!prot){fprintf(stderr,"OOM Q38_ASYNC_READ reservations\n");exit(1);}
+            for(int j=0;j<nh;j++){
+                Slot *sl=&lc->slots[lc->by_expert[uniq[j]]];
+                q38_ehit_mark(m,layer,uniq[j]);m->hits++;sl->used=++m->clock;slot[j]=sl;prot[sl-lc->slots]=1;
+            }
+            for(int j=nh;j<nu;j++){
+                Slot *sl;q38_ehit_mark(m,layer,uniq[j]);m->miss++;
+                if(lc->n<lc->cap){sl=&lc->slots[lc->n++];}
+                else{
+                    const int v=q38_victim(lc,layer,prot);
+                    Q38_NEED(v>=0,"Q38_ASYNC_READ: layer %d has no slot to evict for expert %d",layer,uniq[j]);
+                    sl=&lc->slots[v];if(sl->eid>=0)lc->by_expert[sl->eid]=-1;
+                }
+                sl->eid=-1;sl->used=++m->clock;slot[j]=sl;prot[sl-lc->slots]=1;
+            }
+            free(prot);
+            q38aio_post(m,layer,uniq+nh,slot+nh,nu-nh);
+            m->expert_weight_reads+=(uint64_t)(nu-nh)*3;
+        }
+    }
     for(int j=0,p=0;j<nu;j++){start[j]=p;p+=cnt[j];cnt[j]=0;}
     for(int i=0;i<np;i++){
         if(ondev[i])continue;
@@ -6046,10 +6134,20 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
      * smaller than a step's distinct experts still serves the rows. One wave when they fit. */
     const int wcap=m->cache[layer].cap<1?1:m->cache[layer].cap;
     int kin=Q38_ROWS_NONE,kdn=Q38_ROWS_NONE,loaded=0,x2_done=0;
-    for(int j0=0;j0<nu;j0+=wcap){
-    int nw=nu-j0<wcap?nu-j0:wcap,j1=j0+nw;const int pa=start[j0];int pb=start[j1-1]+cnt[j1-1];
+    for(int j0=0,jstep=0;j0<nu;j0+=jstep){
+    int nw=aio?(j0<nh?nh-j0:nu-j0):(nu-j0<wcap?nu-j0:wcap);jstep=nw;
+    int j1=j0+nw;const int pa=start[j0];int pb=start[j1-1]+cnt[j1-1];
+    if(aio){
+        if(j0>=nh){   /* the read wave: wait for the I/O threads, then publish the slots */
+            double tw=now_s();q38aio_wait();q38_tm_add(m,Q38_TM_EXPERT_READ,tw);
+            LCache *lc=&m->cache[layer];
+            for(int j=nh;j<nu;j++){slot[j]->eid=uniq[j];lc->by_expert[uniq[j]]=(int)(slot[j]-lc->slots);}
+        }
+        loaded=1;
+    } else {
     loaded=nw>=2?q38_expert_get_batch(m,layer,uniq+j0,nw,slot+j0):0;
     if(nw==1){slot[j0]=q38_expert_get(m,layer,uniq[j0]);loaded=1;}
+    }
     kin=kdn=Q38_ROWS_NONE;
     if(loaded){
         kin=q38_rows_kind(&slot[j0]->gate);kdn=q38_rows_kind(&slot[j0]->down);

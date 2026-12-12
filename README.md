@@ -1,6 +1,6 @@
 # moe-on-a-mac
 
-Run a 35B mixture-of-experts model on a 16 GB MacBook at about 12 tokens per second.
+Run a 35B mixture-of-experts model on a 16 GB MacBook at about 14 tokens per second.
 
 This is a fork of [colibri](https://github.com/JustVugg/colibri) by Vincenzo Fornaro, tuned for Apple Silicon. colibri does the hard part: it keeps the hot experts in RAM and streams the rest from the SSD, so a model bigger than your RAM still runs. I profiled it on my Mac, found where the time went, and fixed what I could. This repo is those fixes plus the notes on how I found them.
 
@@ -16,9 +16,10 @@ Tested on an M1 Pro (8-core CPU, 14-core GPU, 16 GB RAM) with Qwen4-35B-A3B, UD-
 | + ARM fast paths, no double caching, 6 experts per token | 8.7 |
 | + bigger expert cache (60 slots per layer) | 9.4 |
 | + 3 MTP drafts with confidence cut | ~9.5 |
-| + early expert reads, NEON quantizer, thread fixes | **12.3** |
+| + early expert reads, NEON quantizer, thread fixes | 12.3 |
+| + read missing experts while cached ones compute | **14.2** |
 
-The last row is the average of 3 runs on normal chat settings (sampling on, 300 tokens, includes startup). The same test on the version before the last row gave 9.2, 9.6 and 10.3. Writing speed alone, without startup and prompt reading, is about 15 tok/s.
+The last two rows are averages of 3 runs each on normal chat settings (sampling on, 300 tokens, includes startup). The last row: 14.3, 14.0 and 14.3, against 11.3, 12.5 and 12.2 without that change, run interleaved.
 
 The full story, step by step: [docs/mac/SPEEDUPS.md](docs/mac/SPEEDUPS.md).
 
@@ -36,6 +37,7 @@ Most changes give the exact same output bits as before. I checked that by compar
 | Matmuls under 64 output rows run on the calling thread | c/ggml_quants.h | yes |
 | Hyper-connection math: sums side by side, mix on all cores | c/qwen38_core.h | yes |
 | Early reads of the next layer's likely experts | c/qwen38_core.h | yes |
+| Missing experts read on I/O threads while cached experts compute | c/qwen38_core.h | yes |
 | Step timers: total, forward, MTP head, hc, mixer, moe | c/qwen38_core.h | yes |
 | Experimental Metal paths (experts, deltanet), off by default | c/qwen36_metal.m, c/metal/qwen36.metal | close, not exact |
 
@@ -49,6 +51,7 @@ Settings that matter, all in [mac/run.sh](mac/run.sh):
 | `Q38_MTP_DRAFTS` / `Q38_MTP_PSTEP` | 3 / 1 | Guess 3 tokens ahead, cut the depth when the guess is unsure. |
 | `Q38_CPU_LOOKAHEAD` / `_MAX` | 1 / 2 | Read the next layer's top 2 likely experts while this layer computes. |
 | `KMP_BLOCKTIME` | 1 | OpenMP threads spin 1 ms between jobs, then sleep. A thread wake-up drops from ~20 us to 1.4 us. |
+| `Q38_ASYNC_READ` / `_THREADS` | 1 / 4 | Read a layer's missing experts on 4 I/O threads while the cached ones compute. Disk wait per step 84 -> 34 ms. |
 
 ## Quick start
 
@@ -86,7 +89,7 @@ I measured where one step goes. On paper, one step reads about 4 GB and should t
 - Thread wake-ups. An OpenMP region cost ~26 us on this Mac, and a step runs about 600 small ones.
 - Waiting on the SSD for experts the cache didn't have.
 
-Now a step takes about 233 ms. The biggest piece left is the SSD wait, about 80 ms.
+Now a step takes about 230 ms on the greedy test (less with sampling). The SSD wait the CPU still sees is about 34 ms; the rest of the reads hide behind expert math.
 
 Details of each technique: [docs/mac/TECHNIQUES.md](docs/mac/TECHNIQUES.md).
 

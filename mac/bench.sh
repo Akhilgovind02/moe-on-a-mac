@@ -9,6 +9,7 @@ L=${1:-run}; HERE=$(cd "$(dirname "$0")/.." && pwd); COLI=$HERE/c/coli
 OUT=${OUT:-/tmp/moe-bench-$L}; CAP=${CAP:-60}
 export Q38_MTP_DRAFTS=${Q38_MTP_DRAFTS:-3} Q38_MTP_PSTEP=${Q38_MTP_PSTEP:-1}
 export Q38_CPU_LOOKAHEAD=${Q38_CPU_LOOKAHEAD:-1} Q38_CPU_LOOKAHEAD_MAX=${Q38_CPU_LOOKAHEAD_MAX:-2} KMP_BLOCKTIME=${KMP_BLOCKTIME:-1}
+export Q38_ASYNC_READ=${Q38_ASYNC_READ:-1} Q38_ASYNC_THREADS=${Q38_ASYNC_THREADS:-4}
 TFLAG="--temp ${TEMP:-0}"; [ "${TEMP:-0}" = default ] && TFLAG=""
 s=$(python3 -c 'import time;print(time.time())')
 COLI_TIMERS=1 /usr/bin/time -l "$COLI" run --model "$MODEL" --ram 12 --cap "$CAP" --no-think $TFLAG --ngen 300 \
