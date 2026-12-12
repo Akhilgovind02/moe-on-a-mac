@@ -1,3 +1,4 @@
+/* Modified by moe-on-a-mac (2026): Apple Silicon speed patches on top of colibri. See README.md and docs/mac/. */
 /* The Metal side of the Qwen3.6 engine, as the C code sees it.
  *
  * qwen36.c owns the model and the order of operations; qwen36_metal.m owns
@@ -74,7 +75,8 @@ int q36_gpu_flush_timed(double *ms);
 /* Keeps the GPU clocks up for `seconds` from now, 0 stops: the graph renews
  * it during prefill and at every decode step (see q36_keepalive). */
 void q36_gpu_keepalive(double seconds);
-uint64_t q36_gpu_keepalive_runs(void);   /* keep-alive dispatches completed so far */
+uint64_t q36_gpu_keepalive_runs(void);
+void q36_gpu_wake(void);   /* one short dispatch, no wait: wakes an idle GPU ahead of a batch */   /* keep-alive dispatches completed so far */
 
 /* Shape of one layer's stateful core (rows = tokens in the batch). */
 typedef struct {

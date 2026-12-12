@@ -1,3 +1,4 @@
+# Modified by moe-on-a-mac (2026): Apple Silicon speed patches on top of colibri. See README.md and docs/mac/.
 # --- Target detection ---
 # Ask the compiler what it actually targets (rofl0r's note on #129): a gcc/clang
 # toolchain reports its target triple via `-dumpmachine`, e.g.
@@ -1873,8 +1874,9 @@ ifneq ($(EXE),)
 .PHONY: qwen38
 qwen38: qwen38$(EXE)
 endif
-qwen38$(EXE): qwen38.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
-	$(CC) $(QWEN36_CFLAGS) qwen38.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o qwen38$(EXE) $(QWEN36_LDFLAGS)
+# METAL=1: Q38_METAL_EXPERTS=1 runs decode's routed experts on the GPU with qwen36_metal.o's GGUF kernels
+qwen38$(EXE): qwen38.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) $(QWEN36_METAL_OBJ) .build-config
+	$(CC) $(QWEN36_CFLAGS) $(if $(QWEN36_METAL_OBJ),-DQ38_METAL) qwen38.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) $(QWEN36_METAL_OBJ) -o qwen38$(EXE) $(QWEN36_LDFLAGS) $(if $(QWEN36_METAL_OBJ),-framework Metal -framework Foundation -framework Accelerate -framework QuartzCore)
 
 .PHONY: qwen38-tiny-generate qwen38-tiny-check
 qwen38-tiny-generate:

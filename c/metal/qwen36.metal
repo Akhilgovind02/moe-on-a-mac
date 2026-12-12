@@ -1,3 +1,4 @@
+// Modified by moe-on-a-mac (2026): Apple Silicon speed patches on top of colibri. See README.md and docs/mac/.
 // Qwen3.6 Metal kernels.
 //
 // Exact kernels keep one fixed arithmetic: operand order, fma placement and
@@ -332,12 +333,41 @@ void q36_dot_i8_r8_rows_n(device const char *q, device const float *sc, device c
                         device const float *x [[buffer(2)]], device float *y [[buffer(3)]],                     \
                         constant q36_dense_args &p [[buffer(4)]], uint z [[threadgroup_position_in_grid]],      \
                         ushort lane [[thread_index_in_simdgroup]]) { body<R>(q, sc, x, y, p, z, lane); }
+// q36_dot_i8_vec4_rows_n with two outputs a SIMD group (ailab patch): at 3-4 rows the four-output kernel's
+// accumulators (R x 4 float4) cut occupancy and ran ~4x slower than two rows on an M1 Pro. Each output keeps its
+// lanes, chain, reduction and scale, so every row still has a one-row step's bits.
+template <uint R>
+void q36_dot_i8_vec2_rows_n(device const char *q, device const float *sc, device const float *x, device float *y,
+                            constant q36_dense_args &p, uint z, ushort lane) {
+    uint o = z * 2;
+    if (o >= p.out) return;
+    device const char *q0 = q + ulong(o) * p.in;
+    float4 acc[R][2];
+    for (uint r = 0; r < R; r++) acc[r][0] = acc[r][1] = 0;
+    for (uint i = uint(lane) * 4; i < p.in; i += 128) {
+        float4 w0 = float4(char4(*(device const packed_char4 *)(q0 + i)));
+        float4 w1 = float4(char4(*(device const packed_char4 *)(q0 + ulong(p.in) + i)));
+        for (uint r = 0; r < R; r++) {
+            float4 xv = q36_load4(x + ulong(r) * p.in + i);
+            acc[r][0] = fma(w0, xv, acc[r][0]);
+            acc[r][1] = fma(w1, xv, acc[r][1]);
+        }
+    }
+    for (uint r = 0; r < R; r++)
+        for (uint k = 0; k < 2; k++) {
+            float sum = simd_sum((acc[r][k].x + acc[r][k].y) + (acc[r][k].z + acc[r][k].w));
+            if (lane == 0) y[ulong(r) * p.out + o + k] = sum * sc[o + k];
+        }
+}
+
 Q36_DOT_ROWS(q36_dot_i8_vec4_rows, q36_dot_i8_vec4_rows_n, 2)
 Q36_DOT_ROWS(q36_dot_i8_vec4_rows, q36_dot_i8_vec4_rows_n, 3)
 Q36_DOT_ROWS(q36_dot_i8_vec4_rows, q36_dot_i8_vec4_rows_n, 4)
 Q36_DOT_ROWS(q36_dot_i8_r8_rows, q36_dot_i8_r8_rows_n, 2)
 Q36_DOT_ROWS(q36_dot_i8_r8_rows, q36_dot_i8_r8_rows_n, 3)
 Q36_DOT_ROWS(q36_dot_i8_r8_rows, q36_dot_i8_r8_rows_n, 4)
+Q36_DOT_ROWS(q36_dot_i8_vec2_rows, q36_dot_i8_vec2_rows_n, 3)
+Q36_DOT_ROWS(q36_dot_i8_vec2_rows, q36_dot_i8_vec2_rows_n, 4)
 
 // Fast GEMV: four consecutive inputs per lane, with independent FMA chains.
 // Packed loads avoid imposing any alignment beyond that of the scalar input.
@@ -2957,6 +2987,50 @@ kernel void q36_dot_gq_vec(device const uchar *w [[buffer(0)]],
                            ushort lane [[thread_index_in_simdgroup]]) {
     q36_dot_gq_lanes<0>(w, tab, x, y, p, p.rows, tg, lane);
 }
+
+// ailab patch: Q8_0 for 2-4 rows (a speculative verify) with each block loaded once for every row. q36_dot_gq_vec
+// runs the rows one after another, so 4 rows cost 4x one row (0.54 vs 0.14 ms for 2048x8192 on an M1 Pro). Each
+// row keeps q36_gqf_q8_0's lanes and chain and q36_gq_lanes_sum, so its bits are the one-row kernel's.
+template <uint R>
+inline void q36_dot_q8_0_rows_n(device const uchar *w, device const float *x, device float *y, constant q36_gq_args &p,
+                                uint tg, ushort lane) {
+    /* two outputs a SIMD group (each output its lpr lanes' chain, as one output a group), sharing every x load */
+    uint lpr = p.lpr, sh = ctz(lpr), o = 2 * ((tg << (5 - sh)) + (lane >> sh)), at = lane & (lpr - 1), il = at % 4;
+    device const uchar *w0 = w + ulong(min(o, p.out - 1)) * p.row_bytes;
+    device const uchar *w1 = w + ulong(min(o + 1, p.out - 1)) * p.row_bytes;
+    float a0[R], a1[R];
+    for (uint r = 0; r < R; r++) a0[r] = a1[r] = 0;
+    for (uint b = at / 4; b < p.in / 32; b += lpr / 4) {
+        device const uchar *b0 = w0 + 34 * ulong(b), *b1 = w1 + 34 * ulong(b);
+        ushort4 u = ushort4(*(device const packed_ushort4 *)(b0 + 2 + 8 * il));
+        ushort4 v = ushort4(*(device const packed_ushort4 *)(b1 + 2 + 8 * il));
+        float4 p0 = float4(float2(as_type<char2>(u.x)), float2(as_type<char2>(u.y)));
+        float4 p1 = float4(float2(as_type<char2>(u.z)), float2(as_type<char2>(u.w)));
+        float4 q0 = float4(float2(as_type<char2>(v.x)), float2(as_type<char2>(v.y)));
+        float4 q1 = float4(float2(as_type<char2>(v.z)), float2(as_type<char2>(v.w)));
+        float d0 = float(*(device const half *)b0), d1 = float(*(device const half *)b1);
+        for (uint r = 0; r < R; r++) {
+            device const float *xp = x + ulong(r) * p.in + 32 * b + 8 * il;
+            float4 x0 = q36_load4(xp), x1 = q36_load4(xp + 4);
+            a0[r] = fma(d0, dot(p0, x0) + dot(p1, x1), a0[r]);
+            a1[r] = fma(d1, dot(q0, x0) + dot(q1, x1), a1[r]);
+        }
+    }
+    for (uint r = 0; r < R; r++) {
+        float s0 = q36_gq_lanes_sum(a0[r], lpr), s1 = q36_gq_lanes_sum(a1[r], lpr);
+        if (at) continue;
+        if (o < p.out) y[ulong(r) * p.out + o] = p.scale != 1.f ? s0 * p.scale : s0;
+        if (o + 1 < p.out) y[ulong(r) * p.out + o + 1] = p.scale != 1.f ? s1 * p.scale : s1;
+    }
+}
+#define Q36_Q8_ROWS(R) \
+    kernel void q36_dot_q8_0_rows##R(device const uchar *w [[buffer(0)]], device const int *tab [[buffer(1)]], \
+                                     device const float *x [[buffer(2)]], device float *y [[buffer(3)]], \
+                                     constant q36_gq_args &p [[buffer(4)]], uint tg [[threadgroup_position_in_grid]], \
+                                     ushort lane [[thread_index_in_simdgroup]]) { q36_dot_q8_0_rows_n<R>(w, x, y, p, tg, lane); }
+Q36_Q8_ROWS(2)
+Q36_Q8_ROWS(3)
+Q36_Q8_ROWS(4)
 
 kernel void q36_dot_gq_row32(device const uchar *w [[buffer(0)]],
                              device const int *tab [[buffer(1)]],

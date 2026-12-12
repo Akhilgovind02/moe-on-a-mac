@@ -1,3 +1,4 @@
+/* Modified by moe-on-a-mac (2026): Apple Silicon speed patches on top of colibri. See README.md and docs/mac/. */
 #ifndef COLI_ENV_H
 #define COLI_ENV_H
 /* coli_env.h — the single place that knows which environment variables exist.
@@ -888,6 +889,8 @@ static const ColiEnvVar coli_env_table[] = {
     {"Q38_DIRECT",                       CE_BOOL  , CE_QWEN38                                      , 0             , NULL},
     {"Q38_DN_GPU", CE_STR, CE_QWEN38, 0, NULL},
     {"Q38_DRAFT_HEAD", CE_STR, CE_QWEN38, 0, NULL},
+    {"Q38_DUMP", CE_STR, CE_QWEN38, 0, NULL},
+    {"Q38_DUMP_POS", CE_STR, CE_QWEN38, 0, NULL},
     {"Q38_EOS",                          CE_INT   , CE_QWEN38                                       , 0             , NULL},
     {"Q38_EXPERT_INT2", CE_STR, CE_QWEN38, 0, NULL},
     {"Q38_EXPERT_INT4", CE_STR, CE_QWEN38, 0, NULL},
@@ -903,6 +906,11 @@ static const ColiEnvVar coli_env_table[] = {
     {"Q38_LOOKAHEAD", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_LOOKAHEAD_MAX", CE_INT, CE_QWEN38, 0, NULL},
     {"Q38_MAXT",                         CE_INT   , CE_QWEN38                                       , 0             , NULL},
+    {"Q38_MDN_CHECK", CE_BOOL, CE_QWEN38, 0, NULL},
+    {"Q38_MDN_KA", CE_BOOL, CE_QWEN38, 0, NULL},
+    {"Q38_MDN_PROF", CE_BOOL, CE_QWEN38, 0, NULL},
+    {"Q38_MDN_WRAPCACHE", CE_BOOL, CE_QWEN38, 0, NULL},
+    {"Q38_METAL_DN", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_MISS_STAGE", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_MISS_STAGE_MIN", CE_INT, CE_QWEN38, 0, NULL},
     {"Q38_MMPROJ", CE_STR, CE_QWEN38, 0, NULL},
@@ -929,6 +937,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"Q38_PREFIX_DISK_MB", CE_FLOAT, CE_QWEN38, 0, NULL},
     {"Q38_PREFIX_LOG",                   CE_BOOL  , CE_QWEN38                                       , 0             , NULL},
     {"Q38_READ_SPLIT", CE_BOOL, CE_QWEN38, 0, NULL},
+    {"Q38_REPLAY", CE_STR, CE_QWEN38, 0, NULL},
     {"Q38_TRUNK_CPU_INT4", CE_STR, CE_QWEN38, 0, NULL},
     {"Q38_TRUNK_CPU_INT8", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_TRUNK_GPU", CE_BOOL, CE_QWEN38, 0, NULL},

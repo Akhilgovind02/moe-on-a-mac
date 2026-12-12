@@ -1,3 +1,4 @@
+// Modified by moe-on-a-mac (2026): Apple Silicon speed patches on top of colibri. See README.md and docs/mac/.
 /* Metal glue for the Qwen3.6 engine.
  *
  * One device, one queue, one library compiled from metal/qwen36.metal (built
@@ -11,6 +12,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <QuartzCore/CABase.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -64,7 +66,8 @@ enum {
     K_GQ_DEQUANT, K_DOT_GQ_EXACT, K_DOT_GQ_VEC, K_DOT_GQ_MM, K_DOT_F32, K_EXPERT_GATE_UP_GQ, K_EXPERT_DOWN_GQ,
     K_EXPERT_GATE_UP_GQ_VEC, K_EXPERT_DOWN_GQ_VEC, K_EXPERT_GATE_UP_GQ_MM, K_EXPERT_DOWN_GQ_MM, K_DOT_GQ_ROW32,
     K_EXPERT_GATE_UP_GQ_VEC32, K_EXPERT_DOWN_GQ_VEC16, K_EXPERT_DOWN_GQ_VEC32, K_EXPERT_GATE_UP_GQ_MM4,
-    K_EXPERT_DOWN_GQ_MM4, K_COUNT
+    K_EXPERT_DOWN_GQ_MM4, K_DOT_I8_VEC2_ROWS3, K_DOT_I8_VEC2_ROWS4,
+    K_DOT_Q8_0_ROWS2, K_DOT_Q8_0_ROWS3, K_DOT_Q8_0_ROWS4, K_COUNT
 };
 static const char *const q36_kernel_names[K_COUNT] = {
     "q36_rmsnorm", "q36_rmsnorm_fast", "q36_dot_i8", "q36_gate", "q36_add",
@@ -92,6 +95,8 @@ static const char *const q36_kernel_names[K_COUNT] = {
     "q36_expert_down_gq", "q36_expert_gate_up_gq_vec", "q36_expert_down_gq_vec", "q36_expert_gate_up_gq_mm",
     "q36_expert_down_gq_mm", "q36_dot_gq_row32", "q36_expert_gate_up_gq_vec32", "q36_expert_down_gq_vec16",
     "q36_expert_down_gq_vec32", "q36_expert_gate_up_gq_mm4", "q36_expert_down_gq_mm4",
+    "q36_dot_i8_vec2_rows3", "q36_dot_i8_vec2_rows4",
+    "q36_dot_q8_0_rows2", "q36_dot_q8_0_rows3", "q36_dot_q8_0_rows4",
 };
 
 static id<MTLDevice> g_device;
@@ -408,6 +413,7 @@ void q36_gpu_barrier(void) {
     if (g_encoder && g_concurrent) [g_encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
+static double g_commit_t;   /* host time of the last commit (Q36_LAT) */
 int q36_gpu_flush(void) {
     if (g_encoder) {
         [g_encoder endEncoding];
@@ -417,6 +423,7 @@ int q36_gpu_flush(void) {
         [g_batch addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             if (cb.status == MTLCommandBufferStatusError) atomic_store(&g_failed, 1);
         }];
+        g_commit_t = CACurrentMediaTime();
         [g_batch commit];
         g_last = g_batch;
         g_batch = nil;
@@ -459,7 +466,23 @@ int q36_gpu_sync(void) {
     @autoreleasepool {
         q36_gpu_flush();
         if (g_last) {
+            /* Q36_SPIN_SYNC=1: poll the batch's status instead of sleeping in waitUntilCompleted, whose
+             * wake-up costs about 1 ms on an M1 Pro: for decode's many short per-layer batches */
+            static int spin = -1;
+            if (spin < 0) { const char *e = getenv("Q36_SPIN_SYNC"); spin = e && *e == '1'; }
+            if (spin) while (g_last.status < MTLCommandBufferStatusCompleted) __builtin_arm_yield();
             [g_last waitUntilCompleted];
+            /* Q36_LAT=1: where a sync's time goes, host clock vs the batch's GPU clock (same timebase) */
+            static int lat = -1; static double s_start, s_gpu, s_wake; static long s_n;
+            if (lat < 0) { const char *e = getenv("Q36_LAT"); lat = e && *e == '1'; }
+            if (lat) {
+                double woke = CACurrentMediaTime();
+                s_start += g_last.GPUStartTime - g_commit_t; s_gpu += g_last.GPUEndTime - g_last.GPUStartTime;
+                s_wake += woke - g_last.GPUEndTime;
+                if (++s_n % 2000 == 0)
+                    fprintf(stderr, "[qwen36-metal] Q36_LAT %ld syncs: commit->GPU start %.3f ms, GPU %.3f ms, GPU end->CPU awake %.3f ms (avg)\n",
+                            s_n, s_start / s_n * 1e3, s_gpu / s_n * 1e3, s_wake / s_n * 1e3);
+            }
             g_last = nil;
         }
         for (int i = 0; i < g_ntimed; i++) {
@@ -528,6 +551,26 @@ static void *q36_keepalive_thread(void *arg) {
     }
     pthread_mutex_unlock(&g_ka_mutex);
     return NULL;
+}
+
+/* One short keep-alive dispatch on the main queue, committed without a wait: sent ahead of a batch
+ * whose inputs the CPU is still making, it wakes an idle GPU (about 1 ms on an M1 Pro) in the
+ * meantime. Fire and forget; the next batch runs after it. */
+void q36_gpu_wake(void) {
+    if (!g_device || !g_queue) return;
+    @autoreleasepool {
+        static id<MTLBuffer> buf;
+        if (!buf) buf = [g_device newBufferWithLength:256 * sizeof(float) options:MTLResourceStorageModeShared];
+        const uint32_t iters = 300u;
+        id<MTLCommandBuffer> cb = [g_queue commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        [e setComputePipelineState:g_pipe[K_KEEPALIVE]];
+        [e setBuffer:buf offset:0 atIndex:0];
+        [e setBytes:&iters length:sizeof(iters) atIndex:1];
+        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [e endEncoding];
+        [cb commit];
+    }
 }
 
 void q36_gpu_keepalive(double seconds) {
@@ -659,6 +702,10 @@ int q36_dot_i8(q36_tensor *y, q36_tensor *x, q36_tensor *q, q36_tensor *sc, int 
             int per = rows > 4 ? (four ? 4 : 1) : vector ? (out % 4 ? 1 : 4) : (out % 8 ? 4 : 8);
             int k = per == 4 && vector ? K_DOT_I8_VEC4_ROWS2 + rows - 2 : per == 8 ? K_DOT_I8_R8_ROWS2 + rows - 2
                     : vector ? K_DOT_I8_VEC4_ROWS : K_DOT_I8_R4_ROWS;
+            /* ailab: 3-4 rows, two outputs a SIMD group (Q36_I8_VEC2=0 keeps four) */
+            static int vec2 = -1;
+            if (vec2 < 0) { const char *v = getenv("Q36_I8_VEC2"); vec2 = !v || *v != '0'; }
+            if (vec2 && per == 4 && vector && rows >= 3) { k = K_DOT_I8_VEC2_ROWS3 + rows - 3; per = 2; }
             id<MTLComputeCommandEncoder> e = q36_encoder(k);
             if (!e) return 0;
             q36_bind(e, q, 0); q36_bind(e, sc, 1); q36_bind(e, x, 2); q36_bind(e, y, 3);
@@ -1426,6 +1473,11 @@ int q36_dot_gq(q36_tensor *y, q36_tensor *x, q36_tensor *w, int type, float scal
          * prompt batches on the matrix units */
         int k = g_exact ? K_DOT_GQ_EXACT : rows == 1 && a.lpr == 32 ? K_DOT_GQ_ROW32 : rows <= 8 ? K_DOT_GQ_VEC
                 : g_pipe[K_DOT_GQ_MM].maxTotalThreadsPerThreadgroup >= 128 ? K_DOT_GQ_MM : K_DOT_GQ_EXACT;
+        /* ailab: Q8_0 at 2-4 rows loads each block once for every row (Q36_Q8_ROWS=0: one row at a time) */
+        static int q8rows = -1;
+        if (q8rows < 0) { const char *v = getenv("Q36_Q8_ROWS"); q8rows = !v || *v != '0'; }
+        int q8r = q8rows && k == K_DOT_GQ_VEC && type == 8 && rows >= 2 && rows <= 4;
+        if (q8r) k = K_DOT_Q8_0_ROWS2 + rows - 2;
         id<MTLComputeCommandEncoder> e = q36_encoder(k);
         if (!e) return 0;
         q36_bind(e, w, 0); [e setBuffer:g_gq_table offset:0 atIndex:1]; q36_bind(e, x, 2); q36_bind(e, y, 3);
@@ -1434,6 +1486,9 @@ int q36_dot_gq(q36_tensor *y, q36_tensor *x, q36_tensor *w, int type, float scal
             [e setThreadgroupMemoryLength:32 * 32 * F4 atIndex:0];      /* the x tile */
             [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(rows + 31) / 32, (NSUInteger)(out + 127) / 128, 1)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (q8r) {
+            uint64_t per = 2 * (32 / a.lpr);   /* outputs a SIMD group */
+            q36_groups(e, ((uint64_t)out + per - 1) / per, 1);
         } else if (k == K_DOT_GQ_VEC || k == K_DOT_GQ_ROW32) {
             q36_groups(e, ((uint64_t)out + 32 / a.lpr - 1) / (32 / a.lpr), 1);
         } else {

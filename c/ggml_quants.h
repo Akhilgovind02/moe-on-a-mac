@@ -1,3 +1,4 @@
+/* Modified by moe-on-a-mac (2026): Apple Silicon speed patches on top of colibri. See README.md and docs/mac/. */
 /* ggml_quants.h -- the GGUF weight formats, decoded natively.
  *
  * A GGUF file stores each tensor as rows of fixed-size blocks in one of the
@@ -195,6 +196,11 @@ static inline int64_t gq_row_bytes(int t, int64_t n) {
 static inline float gq_f16(uint16_t h) {
 #if defined(__F16C__)
     return _cvtsh_ss(h);
+#elif defined(__aarch64__)
+    /* ARM has a hardware half->float convert (FCVT); IEEE conversion is exact, so this is
+     * bit-identical to the software path below, which cost a branchy decode per block. */
+    __fp16 f; memcpy(&f, &h, sizeof f);
+    return (float)f;
 #else
     uint32_t sign = (uint32_t)(h & 0x8000) << 16, exp = (h >> 10) & 0x1f, mant = h & 0x3ff, f;
     if (exp == 0) {
@@ -1497,9 +1503,35 @@ static inline void gq_quant_block_avx2(const float *v, int8_t *q, float *d, int3
     }
 }
 #endif
+#if defined(__ARM_NEON) && defined(__aarch64__) && !defined(__AVX2__)
+/* gq_quant_act_ref's block, four lanes at a time: max |v| (exact in any order), the same
+ * scalar d and 1/d, v*id rounded to nearest-even (vcvtnq, lrintf's default mode), the same
+ * clamp. Byte for byte its codes, scales and sums; the scalar loop with a libm lrintf per
+ * element was 34 us for a 4 x 8192 activation on an M1 Pro. */
+static inline void gq_quant_block_neon(const float *v, int8_t *q, float *d, int32_t *s16) {
+    float32x4_t x[8];
+    for (int i = 0; i < 8; i++) x[i] = vld1q_f32(v + 4 * i);
+    float32x4_t m = vmaxq_f32(vmaxq_f32(vmaxq_f32(vabsq_f32(x[0]), vabsq_f32(x[1])), vmaxq_f32(vabsq_f32(x[2]), vabsq_f32(x[3]))),
+                              vmaxq_f32(vmaxq_f32(vabsq_f32(x[4]), vabsq_f32(x[5])), vmaxq_f32(vabsq_f32(x[6]), vabsq_f32(x[7]))));
+    const float amax = vmaxvq_f32(m);
+    *d = amax / 127.f; const float id = amax > 0.f ? 127.f / amax : 0.f;
+    const int32x4_t hi = vdupq_n_s32(127), lo = vdupq_n_s32(-127);
+    int32x4_t c[8];
+    for (int i = 0; i < 8; i++) c[i] = vmaxq_s32(vminq_s32(vcvtnq_s32_f32(vmulq_n_f32(x[i], id)), hi), lo);
+    s16[0] = vaddvq_s32(vaddq_s32(vaddq_s32(c[0], c[1]), vaddq_s32(c[2], c[3])));
+    s16[1] = vaddvq_s32(vaddq_s32(vaddq_s32(c[4], c[5]), vaddq_s32(c[6], c[7])));
+    for (int h = 0; h < 2; h++) {
+        int16x8_t a0 = vcombine_s16(vmovn_s32(c[4 * h]), vmovn_s32(c[4 * h + 1]));
+        int16x8_t a1 = vcombine_s16(vmovn_s32(c[4 * h + 2]), vmovn_s32(c[4 * h + 3]));
+        vst1q_s8(q + 16 * h, vcombine_s8(vmovn_s16(a0), vmovn_s16(a1)));
+    }
+}
+#endif
 static void gq_quant_act(const float *x, int64_t n, int8_t *xq, float *dx, int32_t *xs) {
 #if defined(__AVX2__)
     for (int64_t b = 0; b < n / 32; b++) gq_quant_block_avx2(x + b * 32, xq + b * 32, dx + b, xs + 2 * b);
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    for (int64_t b = 0; b < n / 32; b++) gq_quant_block_neon(x + b * 32, xq + b * 32, dx + b, xs + 2 * b);
 #else
     gq_quant_act_ref(x, n, xq, dx, xs);
 #endif
@@ -2314,6 +2346,30 @@ static inline void gq_row_all(float *y, int ystride, const gq_act *a, const uint
             }
             return;
         }
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    if (t == GQ_Q8_0) {
+        /* Fused rows: each block's codes and f16 scale are read and converted once, then
+         * multiplied into every activation row. Each row keeps its own accumulator and the exact
+         * op sequence of gq_dot_q8_0's NEON path, so a row's bits do not depend on S. */
+        for (int s0 = 0; s0 < a->S; s0 += GQ_FUSED_ROWS) {
+            const int n = a->S - s0 < GQ_FUSED_ROWS ? a->S - s0 : GQ_FUSED_ROWS;
+            float32x4_t vacc[GQ_FUSED_ROWS];
+            for (int s = 0; s < n; s++) vacc[s] = vdupq_n_f32(0.f);
+            const int8_t *xq0 = a->q + (int64_t)s0 * I; const float *dx0 = a->d + (int64_t)s0 * (I / 32);
+            for (int64_t b = 0; b < I / 32; b++) {
+                const uint8_t *blk = row + b * 34;
+                const int8x16_t w0 = vld1q_s8((const int8_t *)(blk + 2)), w1 = vld1q_s8((const int8_t *)(blk + 18));
+                const float d = gq_f16(gq_rd16(blk));
+                for (int s = 0; s < n; s++) {
+                    const int8_t *xq = xq0 + (int64_t)s * I + b * 32;
+                    const int32x4_t p = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(xq)), w1, vld1q_s8(xq + 16));
+                    vacc[s] = vmlaq_n_f32(vacc[s], vcvtq_f32_s32(p), d * dx0[(int64_t)s * (I / 32) + b]);
+                }
+            }
+            for (int s = 0; s < n; s++) y[(int64_t)(s0 + s) * ystride] = vaddvq_f32(vacc[s]);
+        }
+        return;
     }
 #else
     if (t == GQ_Q8_0) {
@@ -4467,7 +4523,9 @@ static void gq_matmul_act(float *y, const gq_act *a, const uint8_t *W, int t, in
         return;
     }
 #endif
-    #pragma omp parallel for schedule(static)
+    /* a few output rows (the hyper-connections' inject: 4) cost less on this thread than a team's
+     * wake and join (81 -> ~15 us on an M1 Pro); each row is gq_row_all either way, same bits */
+    #pragma omp parallel for schedule(static) if(O >= 64)
     for (int o = 0; o < O; o++) gq_row_all(y + o, O, a, W + (int64_t)o * rb, t, I);
 }
 /* Two matrices on the same activations in one parallel region (gate and up). */

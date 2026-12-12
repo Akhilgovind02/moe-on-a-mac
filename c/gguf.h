@@ -1,3 +1,4 @@
+/* Modified by moe-on-a-mac (2026): Apple Silicon speed patches on top of colibri. See README.md and docs/mac/. */
 /* gguf.h -- read a GGUF model in place.
  *
  * Parses the header of a GGUF file (or of every part of a split model,
@@ -363,6 +364,10 @@ static int gguf_open(gguf_ctx *g, const char *path) {
         if (g->fds[p] < 0) { snprintf(g->err, sizeof g->err, "%s: %s", pp, strerror(errno)); gguf_close(g); return -1; }
 #if defined(O_DIRECT) && !defined(_WIN32)
         if (g->dfds) g->dfds[p] = open(pp, O_RDONLY | O_DIRECT);   /* refused (tmpfs, some FUSE): -1, buffered reads */
+#elif defined(__APPLE__)
+        /* macOS has no O_DIRECT; F_NOCACHE on a twin fd bypasses the unified buffer cache the same
+         * way (as st.h's compat_open_direct does), so an expert read is not cached twice. */
+        if (g->dfds) { g->dfds[p] = open(pp, O_RDONLY); if (g->dfds[p] >= 0) fcntl(g->dfds[p], F_NOCACHE, 1); }
 #endif
 #ifdef _WIN32
         /* A handle from open() is synchronous, and Windows runs one I/O at a time on a synchronous
@@ -425,7 +430,7 @@ static int gguf_read(const gguf_ctx *g, const gguf_tensor *t, void *dst, int64_t
  * No twin, an aligned buffer refused or a short read: gguf_read. Safe in parallel. */
 #define GGUF_DIRECT_ALIGN 4096
 static int gguf_read_direct(const gguf_ctx *g, const gguf_tensor *t, void *dst, int64_t off, int64_t n) {
-#if defined(O_DIRECT) && !defined(_WIN32)
+#if (defined(O_DIRECT) || defined(__APPLE__)) && !defined(_WIN32)
     if (off < 0 || n < 0 || off > t->nbytes || n > t->nbytes - off) return -1;
     const int fd = g->dfds && t->file < g->n_files ? g->dfds[t->file] : -1;
     if (fd < 0 || n == 0) return gguf_read(g, t, dst, off, n);

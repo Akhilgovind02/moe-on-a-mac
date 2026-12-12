@@ -1,3 +1,4 @@
+/* Modified by moe-on-a-mac (2026): Apple Silicon speed patches on top of colibri. See README.md and docs/mac/. */
 /* Qwen3.8-Flash-Next text inference in dependency-free C.
  *
  * The language model is 12 repetitions of three Gated DeltaNet layers and one
@@ -4046,6 +4047,8 @@ int main(int argc, char **argv) {
     g_capture_last_logit=ref_logits!=NULL||(getenv("DUMP")&&*getenv("DUMP"));
     if(is_ref){g_q38_mtp_oracle=full;g_q38_mtp_oracle_n=nfull;}   /* Q38_MTP_FORCE=accept|mixed */
     int64_t hist = q38_telemetry_init(snap, &m);
+    q38_keep_init(&m);   /* Q38_KEEP=<file>: router-level expert pruning */
+    q38_mx_init();   /* Q38_METAL_EXPERTS=1: decode's routed experts on the GPU (METAL=1 builds) */
     if (g_q38_gguf_tier) q38_tier_warm(&m, hist > 0);   /* the CUDA tier's warm start, the history's most used experts first */
 #ifdef COLI_CUDA
     if (g_cuda_chain) q38cc_dm_recheck(&m);   /* every expert on the card: the frame takes them, whatever the RAM cache's size */
