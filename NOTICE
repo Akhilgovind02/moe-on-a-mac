@@ -15,3 +15,12 @@ limitations under the License.
 
 Third-party components bundled with this software and their licenses
 are listed in THIRD_PARTY_NOTICES.md.
+
+----------------------------------------------------------------------
+moe-on-a-mac
+Copyright 2026 Akhilgovind02 (github.com/Akhilgovind02)
+
+This project is a fork of colibri (https://github.com/JustVugg/colibri),
+used under the Apache License 2.0. Files changed from colibri carry a
+"Modified by moe-on-a-mac" line at the top. The changes are listed in
+README.md and docs/mac/. Everything else is colibri's code, unchanged.
