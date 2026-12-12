@@ -50,8 +50,8 @@ Settings that matter, all in [mac/run.sh](mac/run.sh):
 | `num_experts_per_tok` | 6 | The model's default is 8. 6 kept my coding tests at 5 of 5, 4 broke them. |
 | `Q38_MTP_DRAFTS` / `Q38_MTP_PSTEP` | 3 / 1 | Guess 3 tokens ahead, cut the depth when the guess is unsure. |
 | `Q38_CPU_LOOKAHEAD` / `_MAX` | 1 / 2 | Read the next layer's top 2 likely experts while this layer computes. |
-| `KMP_BLOCKTIME` | 1 | OpenMP threads spin 1 ms between jobs, then sleep. A thread wake-up drops from ~20 us to 1.4 us. |
-| `Q38_ASYNC_READ` / `_THREADS` | 1 / 4 | Read a layer's missing experts on 4 I/O threads while the cached ones compute. Disk wait per step 84 -> 34 ms. |
+| `KMP_BLOCKTIME` | 0 | Threads sleep between jobs. Spinning 1 ms (`=1`) helped before async reads; with them it gives the same speed for 45% more CPU work. |
+| `Q38_ASYNC_READ` / `_THREADS` | 1 / 2 | Read a layer's missing experts on 2 I/O threads while the cached ones compute. Disk wait per step 84 -> 34 ms. |
 
 ## Quick start
 
@@ -109,6 +109,18 @@ Details of each technique: [docs/mac/TECHNIQUES.md](docs/mac/TECHNIQUES.md).
 
 - **3-bit experts.** [mac/make-q3-experts.py](mac/make-q3-experts.py) converts only the expert tensors and keeps every other tensor byte for byte. Made from the 4-bit file, it scored 4.1% worse on my quality test (English text 20% worse). A 3-bit build made from the original weights with an imatrix should do better. I have not tested that yet.
 - **Metal.** `make qwen38 METAL=1` builds GPU paths for routed experts (`Q38_METAL_EXPERTS=1`) and deltanet layers (`Q38_METAL_DN=1`). Both are correct and both are slower on an M1 Pro today. They are the start of a whole-layer GPU forward.
+
+## Heat
+
+Speed is not the only cost on a laptop. I use CPU-seconds per token (from `/usr/bin/time`) as a stand-in for power and fan noise; `mac/bench.sh` prints it.
+
+| Setting | tok/s | CPU-s per token | Cores busy on average |
+|---|---|---|---|
+| Spin 1 ms, 4 I/O threads | 11.9 | 0.41 | ~4.9 |
+| **Default: no spin, 2 I/O threads** | **12.2** | **0.28** | **~3.4** |
+| Same on 4 cores (`OMP_NUM_THREADS=4`) | 10.7 | 0.26 | ~2.8 |
+
+For a quieter Mac, `OMP_NUM_THREADS=4` gives up about 12% speed for less heat.
 
 ## Measuring
 

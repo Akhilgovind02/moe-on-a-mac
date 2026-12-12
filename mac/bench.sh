@@ -8,8 +8,8 @@ L=${1:-run}; HERE=$(cd "$(dirname "$0")/.." && pwd); COLI=$HERE/c/coli
 : "${MODEL:?set MODEL to a colibri model directory}"
 OUT=${OUT:-/tmp/moe-bench-$L}; CAP=${CAP:-60}
 export Q38_MTP_DRAFTS=${Q38_MTP_DRAFTS:-3} Q38_MTP_PSTEP=${Q38_MTP_PSTEP:-1}
-export Q38_CPU_LOOKAHEAD=${Q38_CPU_LOOKAHEAD:-1} Q38_CPU_LOOKAHEAD_MAX=${Q38_CPU_LOOKAHEAD_MAX:-2} KMP_BLOCKTIME=${KMP_BLOCKTIME:-1}
-export Q38_ASYNC_READ=${Q38_ASYNC_READ:-1} Q38_ASYNC_THREADS=${Q38_ASYNC_THREADS:-4}
+export Q38_CPU_LOOKAHEAD=${Q38_CPU_LOOKAHEAD:-1} Q38_CPU_LOOKAHEAD_MAX=${Q38_CPU_LOOKAHEAD_MAX:-2} KMP_BLOCKTIME=${KMP_BLOCKTIME:-0}
+export Q38_ASYNC_READ=${Q38_ASYNC_READ:-1} Q38_ASYNC_THREADS=${Q38_ASYNC_THREADS:-2}
 TFLAG="--temp ${TEMP:-0}"; [ "${TEMP:-0}" = default ] && TFLAG=""
 s=$(python3 -c 'import time;print(time.time())')
 COLI_TIMERS=1 /usr/bin/time -l "$COLI" run --model "$MODEL" --ram 12 --cap "$CAP" --no-think $TFLAG --ngen 300 \
@@ -21,6 +21,7 @@ step=$(awk '/request decode/{f=1} f&&/STEP\(all\)/{print $(NF-1); exit}' "$OUT.l
 er=$(awk '/request decode/{f=1} f&&/expert-read/{print $(NF-1); exit}' "$OUT.log")
 rss=$(grep "maximum resident" "$OUT.log" | awk '{printf "%.1f", $1/1e9}')
 tpf=$(grep -h 'qwen38 MTP\] turn' "$OUT.log" | head -1 | grep -oE '[0-9.]+ tokens/forward' | cut -d' ' -f1)
+cpu=$(awk '/ real .* user .* sys/{print $3+$5}' "$OUT.log")   # CPU-seconds burned: a stand-in for power and fan
 python3 -c "
 h,d=[int(x) for x in '$hits'.split()] if '$hits'.strip() else (0,1)
-print('$L: %s tok in %.1fs = %.2f tok/s | step %s ms | disk wait %s ms/step | hit %.1f%% | RSS %s GB | %s tok/step | text md5 %s' % ('$toks', $e-$s, ${toks:-0}/($e-$s), '$step', '$er', 100*h/(h+d), '$rss', '$tpf', '$(md5 -q "$OUT.txt")'))"
+print('$L: %s tok in %.1fs = %.2f tok/s | step %s ms | disk wait %s ms/step | hit %.1f%% | RSS %s GB | %s tok/step | cpu %.2f s/tok | text md5 %s' % ('$toks', $e-$s, ${toks:-0}/($e-$s), '$step', '$er', 100*h/(h+d), '$rss', '$tpf', ${cpu:-0}/max(${toks:-1},1), '$(md5 -q "$OUT.txt")'))"

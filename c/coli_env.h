@@ -937,6 +937,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"Q38_PLE_PREFETCH",                 CE_BOOL  , CE_QWEN38                                       , 0             , NULL},
     {"Q38_PREFILL_BATCH",                CE_BOOL  , CE_QWEN38                                       , 0             , NULL},
     {"Q38_PREFILL_BATCH_ROWS", CE_INT, CE_QWEN38, 0, NULL},
+    {"Q38_PREFILL_WIDE", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_PREFILL_WORKSPACE_MIB", CE_INT, CE_QWEN38, 0, NULL},
     {"Q38_PREFIX_DIR", CE_PATH, CE_QWEN38, 0, NULL},
     {"Q38_PREFIX_DISK", CE_BOOL, CE_QWEN38, 0, NULL},

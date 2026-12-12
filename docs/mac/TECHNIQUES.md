@@ -79,6 +79,10 @@ Each assignment's output is its own, and each row's sum still follows the router
 
 Disk wait the CPU sees: 84 to 34 ms per step. Step median: 266 to 231 ms (4 threads), 222 ms (6 threads). Real chat settings: 12.0 to 14.2 tok/s. With 8 threads one run in two collapsed, every phase slow at once, so keep the thread count modest.
 
+## Heat: stop spinning once reads are async
+
+After async reads, I measured CPU-seconds per token. Threads spinning 1 ms between jobs (`KMP_BLOCKTIME=1`) and 4 I/O threads burned 0.41 CPU-s per token. Sleeping threads (`KMP_BLOCKTIME=0`) and 2 I/O threads burned 0.28 at the same speed: step times 222/222/222 ms against 216/223/191, identical text. The I/O threads now keep the team fed, so spinning only cost power. With 4 cores (`OMP_NUM_THREADS=4`) it drops to 0.26 CPU-s per token at 10.7 tok/s.
+
 ## Metal experiments (negative so far)
 
 - Routed experts on the GPU: 8.8 vs 10.5 tok/s on CPU. Each layer's commit-to-GPU-start costs about 1 ms, and that ate the gain.

@@ -6688,8 +6688,11 @@ static void q38_moe_ex(Model *m,Layer *l,int layer,const float *x,int S,float *o
         /* FP8 experts with a cache smaller than the layer: a prompt keeps the prefill MoE when its
          * chunks are wider than the cap/K-row groups here. Both read an expert once a chunk or a
          * group, so the narrower of the two reads more */
+        /* Q38_PREFILL_WIDE=1: a GGUF prompt takes the prefill MoE's wide chunks too (an expert
+         * read once a chunk of hundreds of rows, not once a cap/K group of ~10) */
+        static int wide=-1; if(wide<0){const char *e=getenv("Q38_PREFILL_WIDE");wide=e&&*e=='1';}
         if((S<=group||m->cache[layer].cap>=E||group>=q38_moe_prefill_rows(&m->c,S)||
-            !q38_layer_fp8_rows(m,layer))&&
+            (!q38_layer_fp8_rows(m,layer)&&!(wide&&g_q38_gguf)))&&
            q38_moe_decode_grouped(m,l,layer,x,n0,out,logits_in,routed_only,0,NULL,NULL,NULL)){
             for(base=n0;base<S;base+=group){
                 int n=S-base<group?S-base:group;
