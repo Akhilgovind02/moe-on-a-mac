@@ -38,6 +38,7 @@ Most changes give the exact same output bits as before. I checked that by compar
 | Hyper-connection math: sums side by side, mix on all cores | c/qwen38_core.h | yes |
 | Early reads of the next layer's likely experts | c/qwen38_core.h | yes |
 | Missing experts read on I/O threads while cached experts compute | c/qwen38_core.h | yes |
+| Wide prompt chunks for GGUF models (`Q38_PREFILL_WIDE`) | c/qwen38_core.h | same text in tests |
 | Step timers: total, forward, MTP head, hc, mixer, moe | c/qwen38_core.h | yes |
 | Experimental Metal paths (experts, deltanet), off by default | c/qwen36_metal.m, c/metal/qwen36.metal | close, not exact |
 
@@ -52,6 +53,7 @@ Settings that matter, all in [mac/run.sh](mac/run.sh):
 | `Q38_CPU_LOOKAHEAD` / `_MAX` | 1 / 2 | Read the next layer's top 2 likely experts while this layer computes. |
 | `KMP_BLOCKTIME` | 0 | Threads sleep between jobs. Spinning 1 ms (`=1`) helped before async reads; with them it gives the same speed for 45% more CPU work. |
 | `Q38_ASYNC_READ` / `_THREADS` | 1 / 2 | Read a layer's missing experts on 2 I/O threads while the cached ones compute. Disk wait per step 84 -> 34 ms. |
+| `Q38_PREFILL_WIDE` / `Q38_PREFILL_BATCH_ROWS` | 1 / 2048 | Read prompts in 2048-token chunks. colibri fed GGUF prompts through the expert step 10 tokens at a time, re-reading experts each time. A 2.2k-token prompt: 123 -> 71 s, SSD reads 121,825 -> 15,006. |
 
 ## Quick start
 

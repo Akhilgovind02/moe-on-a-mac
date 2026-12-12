@@ -79,6 +79,20 @@ Each assignment's output is its own, and each row's sum still follows the router
 
 Disk wait the CPU sees: 84 to 34 ms per step. Step median: 266 to 231 ms (4 threads), 222 ms (6 threads). Real chat settings: 12.0 to 14.2 tok/s. With 8 threads one run in two collapsed, every phase slow at once, so keep the thread count modest.
 
+## Prompt reading: wide chunks
+
+Reading a 2.2k-token prompt took 123 s (about 18 tok/s), and 54 s of it was SSD time: 121,825 expert reads, about 208 GB. colibri sent GGUF prompts through the decode-style expert step in groups of cap / top-k = 60 / 6 = 10 tokens, so each group re-read about 40 experts. Its wide prefill path, which reads an expert once per chunk, was used only for FP8 models, and its chunk size defaults to 32 rows.
+
+`Q38_PREFILL_WIDE=1` sends GGUF prompts to the wide path, and `Q38_PREFILL_BATCH_ROWS` sets the chunk. Prompts already arrive in 2048-token segments, so 2048 is the useful top.
+
+| Chunk | Prompt read | SSD reads | SSD time |
+|---|---|---|---|
+| 10 (before) | 123 s | 121,825 | 54 s |
+| 512 | 74 s | 36,247 | 15 s |
+| 2048 | 71 s | 15,006 | 7 s |
+
+The answer text matched. Now the prompt is limited by CPU math, about 64 s for 2.2k tokens (about 13 trillion operations). That is the job a GPU does best, and with hundreds of rows per hand-off the GPU's ~1 ms start delay no longer matters.
+
 ## Heat: stop spinning once reads are async
 
 After async reads, I measured CPU-seconds per token. Threads spinning 1 ms between jobs (`KMP_BLOCKTIME=1`) and 4 I/O threads burned 0.41 CPU-s per token. Sleeping threads (`KMP_BLOCKTIME=0`) and 2 I/O threads burned 0.28 at the same speed: step times 222/222/222 ms against 216/223/191, identical text. The I/O threads now keep the team fed, so spinning only cost power. With 4 cores (`OMP_NUM_THREADS=4`) it drops to 0.26 CPU-s per token at 10.7 tok/s.

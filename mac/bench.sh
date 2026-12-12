@@ -10,6 +10,7 @@ OUT=${OUT:-/tmp/moe-bench-$L}; CAP=${CAP:-60}
 export Q38_MTP_DRAFTS=${Q38_MTP_DRAFTS:-3} Q38_MTP_PSTEP=${Q38_MTP_PSTEP:-1}
 export Q38_CPU_LOOKAHEAD=${Q38_CPU_LOOKAHEAD:-1} Q38_CPU_LOOKAHEAD_MAX=${Q38_CPU_LOOKAHEAD_MAX:-2} KMP_BLOCKTIME=${KMP_BLOCKTIME:-0}
 export Q38_ASYNC_READ=${Q38_ASYNC_READ:-1} Q38_ASYNC_THREADS=${Q38_ASYNC_THREADS:-2}
+export Q38_PREFILL_WIDE=${Q38_PREFILL_WIDE:-1} Q38_PREFILL_BATCH_ROWS=${Q38_PREFILL_BATCH_ROWS:-2048} Q38_PREFILL_WORKSPACE_MIB=${Q38_PREFILL_WORKSPACE_MIB:-1024}   # prompts in 2048-token chunks: 2.2k prompt 123 -> 71 s, SSD reads 8x fewer
 TFLAG="--temp ${TEMP:-0}"; [ "${TEMP:-0}" = default ] && TFLAG=""
 s=$(python3 -c 'import time;print(time.time())')
 COLI_TIMERS=1 /usr/bin/time -l "$COLI" run --model "$MODEL" --ram 12 --cap "$CAP" --no-think $TFLAG --ngen 300 \
