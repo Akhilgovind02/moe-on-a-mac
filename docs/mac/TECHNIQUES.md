@@ -93,6 +93,22 @@ Reading a 2.2k-token prompt took 123 s (about 18 tok/s), and 54 s of it was SSD 
 
 The answer text matched. Now the prompt is limited by CPU math, about 64 s for 2.2k tokens (about 13 trillion operations). That is the job a GPU does best, and with hundreds of rows per hand-off the GPU's ~1 ms start delay no longer matters.
 
+## Prompts on the GPU
+
+Writing a token runs a few rows at a time, and there the GPU lost: each layer paid about 1 ms just to start GPU work. Reading a prompt runs up to 2048 rows at a time, so that start cost disappears into the work. colibri already had a Metal kernel for this (`q36_dot_gq_mm`, the GPU's 8x8 matrix units, GGUF blocks decoded in place).
+
+Microbench at 2048 rows, Q8_0: 6 core-layer shapes took 81 ms on the GPU and 430 ms on the CPU (5.3x, about 2 vs 0.4 TFLOP/s).
+
+`Q38_GPU_PREFILL=1`:
+- At start, each resident GGUF matrix (566 of them, 2.26 GiB) gets a no-copy Metal view of its rows. Any matmul with 64 or more rows copies x in, runs on the GPU, and copies y out. Writing and draft checks stay on the CPU.
+- Experts: the prompt path loads a wave of up to 60 experts (the cache size). Each expert's rows are gathered into one shared buffer, and gate, up, silu times up and down are queued per expert, with one sync for the whole wave. Each slot keeps a view of its weight buffers.
+
+A 2.2k-token prompt: 71 s to 55 s with the core matmuls, 42 s with the experts too. CPU work: 361 to 110 CPU-s, so far less heat.
+
+The GPU uses float inputs where the CPU rounds them to int8, so the bits differ. The old quality test scored the answer one token at a time, so it never touched this path; `PPL=2` scores with the whole text read as one prompt. CPU: 1.2887, GPU: 1.2893, chunks moving both ways: noise.
+
+Still on the CPU in the prompt path: the router and top-k (about 8.6 s), the deltanet recurrence (4.9 s), attention (3.4 s), and the GPU waits for expert reads (7.2 s).
+
 ## Heat: stop spinning once reads are async
 
 After async reads, I measured CPU-seconds per token. Threads spinning 1 ms between jobs (`KMP_BLOCKTIME=1`) and 4 I/O threads burned 0.41 CPU-s per token. Sleeping threads (`KMP_BLOCKTIME=0`) and 2 I/O threads burned 0.28 at the same speed: step times 222/222/222 ms against 216/223/191, identical text. The I/O threads now keep the team fed, so spinning only cost power. With 4 cores (`OMP_NUM_THREADS=4`) it drops to 0.26 CPU-s per token at 10.7 tok/s.

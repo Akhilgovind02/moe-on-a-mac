@@ -1335,6 +1335,30 @@ static int tf_nll(Model *m, const int *full, int nfull, int np, double *nll_out)
     return scored;
 }
 
+/* PPL=2: the same score with the whole text read as one prompt (q38_forward over full[0..nfull-1),
+ * logits of its last nfull-np rows), so it measures the prompt path's math, not decode's one row
+ * at a time. The forward is chunked like a served prompt's segments. */
+static int tf_nll_prompt(Model *m, const int *full, int nfull, int np, double *nll_out) {
+    Cfg *c = &m->c;
+    if (nfull <= np || np < 1) { fprintf(stderr, "PPL=2 requires full_ids to extend prompt_ids\n"); exit(1); }
+    m->max_t = q38_context_total(c, np, nfull - np, "PPL");
+    q38_validate_ids(c, full, nfull, "full_ids");
+    reset_recurrent(m); ensure_kv(m); m->kv_len = 0;
+    const int S = nfull - 1, want = nfull - np;   /* rows np-1 .. nfull-2 predict tokens np .. nfull-1 */
+    float *lo = q38_forward(m, full, S, 0, want, NULL);
+    if (!lo) { fprintf(stderr, "PPL=2: forward failed\n"); exit(1); }
+    double nll = 0;
+    for (int r = 0; r < want; r++) {
+        const float *l = lo + (int64_t)r * c->vocab;
+        float mx = l[0]; for (int v = 1; v < c->vocab; v++) if (l[v] > mx) mx = l[v];
+        double Z = 0; for (int v = 0; v < c->vocab; v++) Z += exp((double)l[v] - mx);
+        nll += -((double)l[full[np + r]] - mx - log(Z));
+    }
+    free(lo);
+    *nll_out = nll / want;
+    return want;
+}
+
 static int *read_int_array(jval *o, const char *key, int *n_out) {
     return json_read_int_array(o, key, n_out, 1, 1, 0);
 }
@@ -4049,6 +4073,7 @@ int main(int argc, char **argv) {
     int64_t hist = q38_telemetry_init(snap, &m);
     q38_keep_init(&m);   /* Q38_KEEP=<file>: router-level expert pruning */
     q38_mx_init();   /* Q38_METAL_EXPERTS=1: decode's routed experts on the GPU (METAL=1 builds) */
+    q38_gpf_register(&m);   /* Q38_GPU_PREFILL=1: resident matrices viewed by the GPU for prompts */
     if (g_q38_gguf_tier) q38_tier_warm(&m, hist > 0);   /* the CUDA tier's warm start, the history's most used experts first */
 #ifdef COLI_CUDA
     if (g_cuda_chain) q38cc_dm_recheck(&m);   /* every expert on the card: the frame takes them, whatever the RAM cache's size */
@@ -4092,9 +4117,9 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (is_ref && getenv("PPL") && atoi(getenv("PPL")) == 1) {
+    if (is_ref && getenv("PPL") && (atoi(getenv("PPL")) == 1 || atoi(getenv("PPL")) == 2)) {
         double nll; double t = now_s();
-        int scored = tf_nll(&m, full, nfull, np, &nll);
+        int scored = atoi(getenv("PPL")) == 2 ? tf_nll_prompt(&m, full, nfull, np, &nll) : tf_nll(&m, full, nfull, np, &nll);
         double dt = now_s() - t;
         double tot = m.hits + m.miss;
         printf("TF-NLL: %.4f nats/token over %d tokens | ppl = %.2f\n", nll, scored, exp(nll));

@@ -16,6 +16,7 @@ export Q38_CPU_LOOKAHEAD=${Q38_CPU_LOOKAHEAD:-1} Q38_CPU_LOOKAHEAD_MAX=${Q38_CPU
 export KMP_BLOCKTIME=${KMP_BLOCKTIME:-0}   # threads sleep between jobs: with async reads, spinning only burned power (0.41 -> 0.28 CPU-s/token)
 export Q38_ASYNC_READ=${Q38_ASYNC_READ:-1} Q38_ASYNC_THREADS=${Q38_ASYNC_THREADS:-2}   # read missing experts while cached ones compute
 export Q38_PREFILL_WIDE=${Q38_PREFILL_WIDE:-1} Q38_PREFILL_BATCH_ROWS=${Q38_PREFILL_BATCH_ROWS:-2048} Q38_PREFILL_WORKSPACE_MIB=${Q38_PREFILL_WORKSPACE_MIB:-1024}   # prompts in 2048-token chunks: 2.2k prompt 123 -> 71 s, SSD reads 8x fewer
+export Q38_GPU_PREFILL=${Q38_GPU_PREFILL:-1}   # prompts on the GPU (core matmuls + expert waves): 2.2k prompt 71 -> 42 s, CPU work -70%
 case "${1:-chat}" in
   chat)  exec "$COLI" chat --model "$MODEL" --ram "$RAM" --cap "$CAP" ;;
   run)   shift; exec "$COLI" run --model "$MODEL" --ram "$RAM" --cap "$CAP" "$@" ;;

@@ -146,6 +146,7 @@ typedef struct {
     const Vq2Books *vqb;           /* Q38_WEIGHT_VQ2: the sidecar's codebooks (borrowed) */
     const Vq1Books *vq1b;          /* Q38_WEIGHT_VQ1: the sidecar's codebooks (borrowed) */
     void *cc;                      /* COLI_CUDA_CHAIN: the chain's own device copy of a matrix the tier did not place (qwen38_cuda_chain.h) */
+    void *mtl;                     /* Q38_GPU_PREFILL: a no-copy Metal view of a resident GGUF matrix's rows (q38_gpf_register) */
 } Q38Weight;
 
 typedef struct { float *norm; Q38Weight down, up, inject; } GatedResidual;
@@ -206,6 +207,7 @@ typedef struct {
     int eid;
     Q38Weight gate, up, down;
     void *gpu;                     /* Q38_METAL_EXPERTS: the slot's gate|up|down in one shared q36_tensor (the weights' data points in) */
+    void *mtl[3]; const void *mtl_src[3];   /* Q38_GPU_PREFILL: no-copy views of gate/up/down's rows, and the buffer each views */
     uint64_t used;
     void *fp8_slab;
     int64_t fp8_slab_bytes;
@@ -783,8 +785,11 @@ static void q38_xf16_rows(float *y,int ys,const Q38Weight *w,const gq_act *ga,in
     }
 }
 #endif
+static int g_q38_gpf_min;   /* Q38_GPU_PREFILL: rows from which a resident matrix runs on the GPU (0: off) */
+static int q38_gpf_mm(float *y,const float *x,const Q38Weight *w,int S,int I,int O);
 static void q38_weight_matmul(float *y,const float *x,const Q38Weight *weight,
                               int S,int I,int O) {
+    if(g_q38_gpf_min&&S>=g_q38_gpf_min&&weight&&weight->mtl&&!g_q38_rowwise&&q38_gpf_mm(y,x,weight,S,I,O))return;
     /* Every CPU kernel below computes a row the same way whatever S is, so an
      * MTP verify forward (S=2) reproduces two decode steps bit for bit. A
      * device answers S == 1 and S > 1 by different routes (the VRAM trunk
@@ -3240,6 +3245,14 @@ static void q38_mx_init(void){
         if(q36_gpu_init()){q36_gpu_set_exact(0);g_q38_mdn=1;fprintf(stderr,"[qwen38] Q38_METAL_DN: DeltaNet layers on the GPU\n");}
         else fprintf(stderr,"[qwen38] Q38_METAL_DN: no usable Metal device, DeltaNet stays on the CPU\n");
     }
+    const char *gp=getenv("Q38_GPU_PREFILL");
+    if(gp&&*gp=='1'&&g_q38_gguf){
+        if(q36_gpu_init()){
+            q36_gpu_set_exact(0);
+            const char *mr=getenv("Q38_GPU_PREFILL_ROWS");g_q38_gpf_min=mr&&*mr?atoi(mr):64;if(g_q38_gpf_min<9)g_q38_gpf_min=9;
+            fprintf(stderr,"[qwen38] Q38_GPU_PREFILL: resident matrices on the GPU from %d rows (prompts)\n",g_q38_gpf_min);
+        } else fprintf(stderr,"[qwen38] Q38_GPU_PREFILL: no usable Metal device, prompts stay on the CPU\n");
+    }
     const char *e=getenv("Q38_METAL_EXPERTS");
     if(!(e&&*e=='1'&&g_q38_gguf))return;
     if(!q36_gpu_init()){fprintf(stderr,"[qwen38] Q38_METAL_EXPERTS: no usable Metal device, experts stay on the CPU\n");return;}
@@ -3247,7 +3260,14 @@ static void q38_mx_init(void){
     fprintf(stderr,"[qwen38] Q38_METAL_EXPERTS: decode's routed experts on the GPU (%s)\n",q36_gpu_device_name());
 }
 #else
+static void q38_gpf_register(Model *m){(void)m;}
+static int q38_gpf_wave(Model *m,Slot **slots,const int *experts,int count,const int *group_counts,const int *group_offsets,
+                        const int *assignments,const float *xc,int K,float *routed_out){
+    (void)m;(void)slots;(void)experts;(void)count;(void)group_counts;(void)group_offsets;(void)assignments;(void)xc;(void)K;(void)routed_out;return 0;}
+static int q38_gpf_mm(float *y,const float *x,const Q38Weight *w,int S,int I,int O){(void)y;(void)x;(void)w;(void)S;(void)I;(void)O;return 0;}
 static void q38_mx_init(void){
+    const char *gp=getenv("Q38_GPU_PREFILL");
+    if(gp&&*gp=='1')fprintf(stderr,"[qwen38] Q38_GPU_PREFILL: this build has no Metal (make qwen38 METAL=1)\n");
     const char *d=getenv("Q38_METAL_DN");
     if(d&&*d=='1')fprintf(stderr,"[qwen38] Q38_METAL_DN: this build has no Metal (make qwen38 METAL=1)\n");
     const char *e=getenv("Q38_METAL_EXPERTS");
@@ -3977,6 +3997,104 @@ static q36_tensor *q38_mtl_wrap_new(const void *p,size_t bytes){
 static q36_tensor *q38_mtl_weight(const Q38Weight *w){
     if(w->kind!=Q38_WEIGHT_GGML||!w->data||!q36_gq_row_bytes(w->gq_type,w->cols))return NULL;
     return q38_mtl_wrap(w->data,(size_t)gq_row_bytes(w->gq_type,w->cols)*(size_t)w->rows);
+}
+/* Q38_GPU_PREFILL: each resident GGUF matrix gets a no-copy view of its rows once (they live as long as
+ * the model, so the view never outlives them); a prompt's matmul then copies x in and y out of two
+ * shared scratch buffers around q36_dot_gq's matrix-unit kernel. Float activations, not the CPU's int8:
+ * more exact, not the same bits. ponytail: one sync per matmul (~1 ms of ~5-35 at 2048 rows); upgrade:
+ * keep a layer's chain on the GPU. */
+static void q38_gpf_one(Q38Weight *w,int *n,size_t *bytes){
+    if(!w||w->mtl||w->kind!=Q38_WEIGHT_GGML||!w->data||!q36_gq_row_bytes(w->gq_type,w->cols))return;
+    w->mtl=q38_mtl_weight(w);(*n)++;*bytes+=(size_t)gq_row_bytes(w->gq_type,w->cols)*(size_t)w->rows;
+}
+static void q38_gpf_register(Model *m){
+    if(!g_q38_gpf_min)return;
+    Cfg *c=&m->c;int n=0;size_t bytes=0;
+    q38_gpf_one(&m->lm_head,&n,&bytes);q38_gpf_one(&m->final_gr.down,&n,&bytes);q38_gpf_one(&m->final_gr.up,&n,&bytes);
+    for(int i=0;i<q38_layer_rows(m);i++){
+        Layer *l=&m->L[i];
+        Q38Weight *ws[]={&l->attn_gr.down,&l->attn_gr.up,&l->attn_gr.inject,&l->mlp_gr.down,&l->mlp_gr.up,
+                         &l->mlp_gr.inject,&l->router,&l->sh_g,&l->sh_u,&l->sh_d,&l->q,&l->k,&l->v,&l->o,
+                         &l->idx_qk,&l->dn_qkv,&l->dn_z,&l->dn_b,&l->dn_a,&l->dn_out,&l->ple_key,&l->ple_value};
+        for(size_t k=0;k<sizeof ws/sizeof ws[0];k++)q38_gpf_one(ws[k],&n,&bytes);
+    }
+    (void)c;
+    fprintf(stderr,"[qwen38] Q38_GPU_PREFILL: %d resident matrices viewed by the GPU (%.2f GiB, no copy)\n",n,bytes/1073741824.0);
+}
+static int q38_gpf_mm(float *y,const float *x,const Q38Weight *w,int S,int I,int O){
+#ifdef _OPENMP
+    if(omp_in_parallel())return 0;
+#endif
+    if(w->rows!=O||w->cols!=I)return 0;
+    static q36_tensor *tx,*ty;static size_t cx,cy;
+    const size_t bx=(size_t)S*I*sizeof(float),by=(size_t)S*O*sizeof(float);
+    if(bx>cx){q36_tensor_free(tx);tx=q36_tensor_new(bx);cx=tx?bx:0;}
+    if(by>cy){q36_tensor_free(ty);ty=q36_tensor_new(by);cy=ty?by:0;}
+    if(!tx||!ty)return 0;
+    memcpy(q36_tensor_data(tx),x,bx);
+    if(!q36_dot_gq(ty,tx,(q36_tensor*)w->mtl,w->gq_type,1.f,S,I,O))return 0;
+    q36_gpu_sync();
+    memcpy(y,q36_tensor_data(ty),by);
+    return 1;
+}
+static q36_tensor *q38_gpf_slot_view(Slot *sl,int k){
+    Q38Weight *w=k==0?&sl->gate:k==1?&sl->up:&sl->down;
+    if(w->kind!=Q38_WEIGHT_GGML||!w->data||!q36_gq_row_bytes(w->gq_type,w->cols))return NULL;
+    if(!sl->mtl[k]||sl->mtl_src[k]!=w->data){
+        if(sl->mtl[k])q36_tensor_free((q36_tensor*)sl->mtl[k]);
+        sl->mtl[k]=q38_mtl_weight(w);sl->mtl_src[k]=w->data;
+    }
+    return (q36_tensor*)sl->mtl[k];
+}
+/* One wave of a prompt chunk's routed experts (all loaded): each expert's rows gathered into a shared
+ * input buffer, gate, up, silu*up and down queued per expert, one sync, outputs copied to their
+ * assignment places in routed_out (group order, as the CPU loop writes them). 0: nothing done. */
+static int q38_gpf_wave(Model *m,Slot **slots,const int *experts,int count,const int *group_counts,const int *group_offsets,
+                        const int *assignments,const float *xc,int K,float *routed_out){
+    const int H=m->c.hidden,I=m->c.inter;int total=0;
+    for(int j=0;j<count;j++){
+        total+=group_counts[experts[j]];
+        for(int k=0;k<3;k++)if(!q38_gpf_slot_view(slots[j],k))return 0;
+    }
+    if(total<1)return 1;
+    static q36_tensor *tin,*tg,*tu,*th,*tout;static size_t cap;
+    if((size_t)total>cap){
+        q36_tensor_free(tin);q36_tensor_free(tg);q36_tensor_free(tu);q36_tensor_free(th);q36_tensor_free(tout);
+        tin=q36_tensor_new((size_t)total*H*4);tg=q36_tensor_new((size_t)total*I*4);tu=q36_tensor_new((size_t)total*I*4);
+        th=q36_tensor_new((size_t)total*I*4);tout=q36_tensor_new((size_t)total*H*4);
+        if(!tin||!tg||!tu||!th||!tout){fprintf(stderr,"OOM Q38_GPU_PREFILL expert scratch\n");exit(1);}
+        cap=(size_t)total;
+    }
+    float *in=(float*)q36_tensor_data(tin);
+    q36_tensor *views[5*512];int nv=0;
+    for(int j=0,r=0;j<count;j++){
+        const int e=experts[j],n=group_counts[e],first=group_offsets[e];
+        if(n<1)continue;
+        for(int a=0;a<n;a++)memcpy(in+(int64_t)(r+a)*H,xc+(int64_t)(assignments[first+a]/K)*H,(size_t)H*sizeof(float));
+        if(nv+5>(int)(sizeof views/sizeof views[0])){fprintf(stderr,"Q38_GPU_PREFILL: wave over %d experts\n",count);exit(1);}
+        q36_tensor *vi=q36_tensor_view(tin,(size_t)r*H*4,(size_t)n*H*4),*vg=q36_tensor_view(tg,(size_t)r*I*4,(size_t)n*I*4),
+                   *vu=q36_tensor_view(tu,(size_t)r*I*4,(size_t)n*I*4),*vh=q36_tensor_view(th,(size_t)r*I*4,(size_t)n*I*4),
+                   *vo=q36_tensor_view(tout,(size_t)r*H*4,(size_t)n*H*4);
+        views[nv++]=vi;views[nv++]=vg;views[nv++]=vu;views[nv++]=vh;views[nv++]=vo;
+        Slot *sl=slots[j];
+        if(!q36_dot_gq(vg,vi,(q36_tensor*)sl->mtl[0],sl->gate.gq_type,1.f,n,H,I)||
+           !q36_dot_gq(vu,vi,(q36_tensor*)sl->mtl[1],sl->up.gq_type,1.f,n,H,I)||
+           !q36_silu_mul(vh,vg,vu,n*I)||
+           !q36_dot_gq(vo,vh,(q36_tensor*)sl->mtl[2],sl->down.gq_type,1.f,n,I,H)){
+            fprintf(stderr,"Q38_GPU_PREFILL: a kernel refused expert %d (%d rows) -- refusing\n",e,n);exit(1);
+        }
+        r+=n;
+    }
+    q36_gpu_sync();
+    for(int i=0;i<nv;i++)q36_tensor_free(views[i]);
+    const float *outp=(const float*)q36_tensor_data(tout);
+    for(int j=0,r=0;j<count;j++){
+        const int e=experts[j],n=group_counts[e];
+        if(n<1)continue;
+        memcpy(routed_out+(int64_t)group_offsets[e]*H,outp+(int64_t)r*H,(size_t)n*H*sizeof(float));
+        r+=n;
+    }
+    return 1;
 }
 static q36_tensor *q38_mdn_scratch(size_t floats){
     q36_tensor *t=q36_tensor_new(floats*sizeof(float));
@@ -6403,6 +6521,9 @@ static int q38_moe_prefill_rows(const Cfg *c,int requested) {
  * grouped order, assignment ids in assign[]) gathered, run as one batch and their
  * outputs scattered to their places in routed_out, where the reduction reads them.
  * Row for row the same arithmetic as the grouped loop below. */
+/* Q38_GPU_PREFILL: a wave of a prompt chunk's experts on the GPU, one sync (below, Metal builds) */
+static int q38_gpf_wave(Model *m,Slot **slots,const int *experts,int count,const int *group_counts,const int *group_offsets,
+                        const int *assignments,const float *xc,int K,float *routed_out);
 static void q38_prefill_expert_rows(Model *m,Slot *expert,const float *xc,int K,const int *assign,
                                     const int *pos,int n,float *in,float *gate,float *up,float *routed_out) {
     if(n<1)return;
@@ -6594,6 +6715,12 @@ static void q38_moe_prefill(Model *m,Layer *l,int layer,const float *x,
             if(load_count>load_limit)load_count=load_limit;
             int loaded_batch=load_count>=2&&q38_expert_get_batch(
                 m,layer,cpu_unique+unique_base,load_count,batch_slots);
+            if(loaded_batch&&!vk&&!g_q38_act&&g_q38_gpf_min&&rows>=g_q38_gpf_min){
+                phase_started=now_s();
+                const int done=q38_gpf_wave(m,batch_slots,cpu_unique+unique_base,load_count,group_counts,group_offsets,
+                                            assignments,x+(int64_t)base*H,K,routed_out);
+                if(done){q38_tm_add(m,Q38_TM_ROUTED_EXPERT,phase_started);unique_base+=load_count;continue;}
+            }
             for(int offset=0;offset<load_count;offset++) {
                 int e=cpu_unique[unique_base+offset];
                 int count=group_counts[e];
